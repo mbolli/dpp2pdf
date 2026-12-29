@@ -89,7 +89,8 @@ A path that starts with `Images::` is a picture built into ifolor Designer, such
 **Text**
 
 - `OrigFilePath`: a `DPT` file with RTF. Font sizes are in points at the resolution of the sheet.
-- `valign`: `top`, `center` or `bottom`
+- `valign`: `top`, `center` or `bottom`, top if it is missing
+- `tooLong`: `0` in all samples. Presumably `1` for a text that does not fit its box.
 
 **ColorRectangle**
 
