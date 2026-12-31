@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""Render an ifolor Designer photo book (.dpp) to a PDF, without ifolor. Needs ImageMagick 7."""
-import argparse, hashlib, json, os, re, shutil, subprocess, sys, tempfile, zlib
+"""Render an ifolor Designer photo book (.dpp or .ipp) to a PDF, without ifolor. Needs ImageMagick 7."""
+import argparse, hashlib, io, json, math, os, re, shutil, subprocess, sys, tempfile, zipfile, zlib
+import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 
 ap = argparse.ArgumentParser(description=__doc__)
-ap.add_argument('dpp', help='the project file')
+ap.add_argument('dpp', help='the project file: BOOK.dpp, or Project.ipp in the folder of the project')
 ap.add_argument('pdf', nargs='?', help='output, default: next to the project')
-ap.add_argument('--data', help='folder with the photos and texts, default: "<project> Data" next to the project')
+ap.add_argument('--data', help='folder with the photos and texts, default: "<project> Data" next to a .dpp, the folder of an .ipp')
 ap.add_argument('--replace', metavar='JSON', help='file with {"photo id": "path"} for photos missing in the data folder')
 ap.add_argument('--sheets', metavar='DIR', help='keep the rendered sheets (JPEG) in this folder')
 ap.add_argument('--fonts', default=os.path.join(os.path.dirname(os.path.abspath(__file__)), 'fonts'),
@@ -16,7 +17,10 @@ ap.add_argument('--original-fonts', metavar='DIR',
 ap.add_argument('--workers', type=int, default=4, help='sheets rendered at the same time, default: 4')
 args = ap.parse_args()
 stem = os.path.splitext(args.dpp)[0]
-data, out = args.data or stem + ' Data', args.pdf or stem + '.pdf'
+new = args.dpp.lower().endswith('.ipp')
+folder = os.path.dirname(os.path.abspath(args.dpp))
+data = args.data or (folder if new else stem + ' Data')
+out = args.pdf or (f'{folder}/{os.path.basename(folder)}.pdf' if new else stem + '.pdf')
 repl = json.load(open(args.replace)) if args.replace else {}
 if not shutil.which('magick'):
     sys.exit('ImageMagick 7 (magick) not found')
@@ -26,8 +30,13 @@ work = args.sheets or tmp.name
 SANS = ['FiraSans-Regular.ttf', 'FiraSans-Bold.ttf', 'FiraSans-Italic.ttf', 'FiraSans-BoldItalic.ttf']
 SERIF = ['Baskervville-Regular.ttf', 'Baskervville-Bold.ttf'] * 2
 GEOMETRIC = ['texgyreadventor-regular.otf', 'texgyreadventor-bold.otf', 'texgyreadventor-italic.otf', 'texgyreadventor-bold.otf']
+DIN = ['BarlowSemiCondensed-Regular.ttf', 'BarlowSemiCondensed-Bold.ttf',
+       'BarlowSemiCondensed-Italic.ttf', 'BarlowSemiCondensed-BoldItalic.ttf']
+CAPITALS = ['AmaticSC-Regular.ttf', 'AmaticSC-Bold.ttf'] * 2
 SIMILAR = [('baskerville|times|garamond|georgia|cambria|book antiqua', SERIF),
-           ('century gothic|avant ?garde|futura|champagne', GEOMETRIC)]
+           ('century gothic|avant ?garde|futura|champagne', GEOMETRIC),
+           ('bahnschrift|\\bdin\\b', DIN),
+           ('beauty heart|amatic', CAPITALS)]
 LIMITS = ['-limit', 'thread', '2', '-limit', 'width', '64KP', '-limit', 'height', '64KP']
 
 
@@ -51,7 +60,7 @@ def attr(s, name, default=0.0):
 
 names = {}
 for d, _, fs in os.walk(data):
-    if os.path.basename(d) not in ('preview', 'thumb'):
+    if not new and os.path.basename(d) not in ('preview', 'thumb'):
         for f in fs:
             names[os.path.splitext(f)[0].lower()] = os.path.join(d, f)
 missing = []
@@ -117,6 +126,33 @@ def rtf(path):
     return lines
 
 
+def xaml(path):
+    """The lines of a text in an .ipp project, in the form rtf() returns. The text is a XAML package, sizes are in 1/96 inch."""
+    root = ET.fromstring(zipfile.ZipFile(io.BytesIO(unpack(path))).read('Xaml/Document.xaml'))
+    lines = []
+
+    def walk(e, style):
+        style = {**style, **e.attrib}
+        tag = e.tag.split('}')[1]
+        points = float(style.get('FontSize', 16)) * 0.75
+        if tag == 'Paragraph':
+            align = {'Center': 'Center', 'Right': 'East'}.get(style.get('TextAlignment'), 'West')
+            lines.append((align, points, []))
+        elif tag == 'LineBreak':
+            lines.append((lines[-1][0], points, []))
+        elif tag == 'Run' and e.text:
+            font = font_file(style.get('FontFamily', ''), style.get('FontWeight') == 'Bold', style.get('FontStyle') == 'Italic')
+            c = style.get('Foreground', '#FF000000')
+            lines[-1][2].append((e.text, font, points, '#' + c[3:] + c[1:3]))
+        for child in e:
+            walk(child, style)
+
+    walk(root, {})
+    while lines and not ''.join(t for t, *_ in lines[-1][2]).strip():
+        lines.pop()
+    return lines
+
+
 def text_layer(lines, w, h, dpi, valign, name, fits, scale=1.0):
     """Draws the lines into a transparent PNG of the size of the text box.
     A text that fitted in ifolor is made smaller if a wider replacement font makes it overflow."""
@@ -138,6 +174,8 @@ def text_layer(lines, w, h, dpi, valign, name, fits, scale=1.0):
             lw, lh = map(int, size.split())
             if lw <= w:
                 break
+            if fits and scale > 0.5 and ' ' not in ''.join(t for t, *_ in runs).strip():  # a word must not break
+                return text_layer(lines, w, h, dpi, valign, name, fits, scale - 0.03)
         placed.append((f, {'West': 0, 'Center': (w - lw) // 2, 'East': w - lw}[align], top))
         top += lh
     if top > h and fits and scale > 0.75:
@@ -162,18 +200,25 @@ def background(page, side):
     return m.group(1) if m else '#FFFFFF'
 
 
-def photo(i, obj, w, h):
-    p = find(obj)
-    if not p:
-        src = text('SourceFilePath', obj).split('\\')[-1]
-        missing.append((i, src))
-        return ['-size', f'{w}x{h}', 'xc:#3a3a3a', '-fill', '#bbbbbb', '-font', os.path.join(args.fonts, SANS[0]), '-pointsize', '60',
+def no_photo(i, src, w, h):
+    missing.append((i, src))
+    return ['-size', f'{w}x{h}', 'xc:#3a3a3a', '-fill', '#bbbbbb', '-font', os.path.join(args.fonts, SANS[0]), '-pointsize', '60',
                 '-gravity', 'center', '-annotate', '0', literal(f'photo missing\n{src}')]
+
+
+def dimensions(p):
+    """Width and height as stored in the file, then as shown."""
     iw, ih, turn = subprocess.check_output(['magick', 'identify', *LIMITS, '-ping', '-format', '%w %h %[orientation]\n', p],
                                            text=True, stderr=subprocess.DEVNULL).split('\n')[0].split()
     iw, ih = int(iw), int(ih)
-    fw, fh = iw, ih  # as stored in the file
-    iw, ih = (ih, iw) if turn in ('LeftTop', 'RightTop', 'RightBottom', 'LeftBottom') else (iw, ih)
+    return (iw, ih, ih, iw) if turn in ('LeftTop', 'RightTop', 'RightBottom', 'LeftBottom') else (iw, ih, iw, ih)
+
+
+def photo(i, obj, w, h):
+    p = find(obj)
+    if not p:
+        return no_photo(i, text('SourceFilePath', obj).split('\\')[-1], w, h)
+    fw, fh, iw, ih = dimensions(p)
     x, y, vw, vh = 0, 0, 1, 1
     v = re.search(r'<VisiblePart[^>]*>', obj)
     if v:
@@ -184,11 +229,91 @@ def photo(i, obj, w, h):
     if v:
         layer += ['-crop', f'%[fx:round({vw}*w)]x%[fx:round({vh}*h)]+%[fx:round({x}*w)]+%[fx:round({y}*h)]', '+repage']
     layer += ['-colorspace', 'sRGB', '-resize', f'{w}x{h}^', '-gravity', 'center', '-extent', f'{w}x{h}']
-    if iw * ih > 60e6:  # panoramas: two on one sheet exceed ImageMagick's cache limit
-        f = f'{tmp.name}/large-{i:03d}-{os.path.basename(p)}.png'
-        subprocess.run(['magick', *LIMITS, *layer, '-strip', f], stderr=subprocess.DEVNULL)
-        return [f]
-    return layer
+    return apart(i, p, layer) if iw * ih > 60e6 else layer
+
+
+def apart(i, p, layer):
+    """Panoramas: two on one sheet exceed ImageMagick's cache limit."""
+    f = f'{tmp.name}/large-{i:03d}-{os.path.basename(p)}.png'
+    subprocess.run(['magick', *LIMITS, *layer, '-strip', f], stderr=subprocess.DEVNULL)
+    return [f]
+
+
+def photo_ipp(i, content, w, h):
+    """The photo of an .ipp project in its frame. The visible part is given by its centre and the sheet pixels per photo pixel."""
+    ident, _, src = content.findtext('Id').partition('|')
+    if src.startswith('plugin?'):
+        return None
+    p = next((f for f in (os.path.join(data, d, ident) for d in ('Photos', 'PhotoPreviews/Highres')) if os.path.exists(f)), repl.get(ident))
+    if not p:
+        return no_photo(i, src.split('?')[1].split('\\')[-1], w, h)
+    fw, fh, iw, ih = dimensions(p)
+    ops = content.find('Processing/ToApply')
+    ops = [] if ops is None else list(ops)
+    turn = sum(int(o.get('rotation')[6:]) for o in ops if o.tag == 'OrthogonalRotationOperation' and o.get('rotation', '').startswith('Rotate'))
+    if turn % 180:
+        iw, ih = ih, iw
+    v = next((o for o in ops if o.tag == 'VisibleRectOperation'), None)
+    scale, x, y, level = max(w / iw, h / ih), 0.5, 0.5, 0
+    if v is not None:
+        x, y, level = float(v.get('x')), float(v.get('y')), float(v.get('levelingAngle', 0))
+        if os.path.dirname(p).endswith('Photos'):  # the previews are smaller than the photos the factor is for
+            scale = max(scale, float(v.get('scaleFactor')))
+    vw, vh = w / scale / iw, h / scale / ih
+    x, y = (min(max(c - part / 2, 0), 1 - part) for c, part in ((x, vw), (y, vh)))
+    need = min(1, 2 * scale)
+    layer = ['-define', f'jpeg:size={round(fw * need)}x{round(fh * need)}', p, '-auto-orient']
+    if turn % 360:
+        layer += ['-rotate', str(turn % 360), '+repage']
+    if level:
+        layer += ['-distort', 'SRT', str(level), '+repage']
+    layer += ['-crop', f'%[fx:round({vw}*w)]x%[fx:round({vh}*h)]+%[fx:round({x}*w)]+%[fx:round({y}*h)]', '+repage',
+              '-colorspace', 'sRGB', '-resize', f'{w}x{h}!']
+    for o in ops:
+        e = o.find('.//ContrastAdjustEffect')
+        if e is not None:
+            b, c, sat = (float(e.findtext(k, '1')) for k in ('Brightness', 'Contrast', 'Saturation'))
+            layer += ['-modulate', f'100,{100 * sat:.1f}', '-evaluate', 'Multiply', f'{b * c:.4f}', '-evaluate', 'Add', f'{50 * (1 - c):.2f}%']
+    return apart(i, p, layer) if iw * ih > 60e6 else layer
+
+
+def render_ipp(job):
+    i, page = job
+    d = page.find('PageDescription')
+    W, H, dpi = (int(d.get(k)) for k in ('width', 'height', 'dpi'))
+    cmd = ['magick', *LIMITS, '-size', f'{W}x{H}', 'xc:white']
+    order = lambda e: int(e.get('order', 0))
+    groups = [page.find('PageBackground'), *sorted(page.findall('PageLayers/PageLayer'), key=order)]
+    for number, obj in enumerate(o for g in groups if g is not None for o in sorted(g.findall('PageObjects/PageObject'), key=order)):
+        l, t, w, h = (float(obj.find('Rectangle').get(k)) for k in ('x', 'y', 'width', 'height'))
+        # rounding the edges, not the size, leaves no gap between neighbours
+        l, t, w, h = round(l), round(t), max(1, round(l + w) - round(l)), max(1, round(t + h) - round(t))
+        content = next(iter(obj.find('Foreground') if obj.find('Foreground') is not None else []), None)
+        layer = None
+        if content is None:
+            continue
+        if content.tag == 'PageObjectColorContent':
+            c = content.find('Color')
+            layer = ['-size', f'{w}x{h}', 'xc:#' + ''.join('%02x' % int(c.get('color' + k)) for k in 'RGBA')]
+        elif content.tag == 'PageObjectImageContent':
+            layer = photo_ipp(i, content, w, h)
+        elif content.tag == 'PageObjectTextContent':
+            f = os.path.join(data, 'Texts', content.get('textId'))
+            lines = xaml(f) if os.path.exists(f) else []
+            if lines:
+                layer = text_layer(lines, w, h, dpi, content.get('verticalTextAlign', '').lower(), f'{tmp.name}/text-{i:03d}-{number}', True)
+        if not layer:
+            continue
+        opacity = float(obj.get('foregroundOpacity', 1))
+        if opacity < 1:
+            layer += ['-alpha', 'set', '-channel', 'A', '-evaluate', 'Multiply', str(opacity), '+channel']
+        a = sum(float(o.get('degree')) for o in obj.findall('Processing/ToApply/RotationOperation'))
+        if a % 360:
+            c, s = abs(math.cos(math.radians(a))), abs(math.sin(math.radians(a)))
+            layer += ['-background', 'none', '-rotate', str(a), '+repage']
+            l, t = l + (w - w * c - h * s) / 2, t + (h - w * s - h * c) / 2
+        cmd += ['(', *layer, ')', '-gravity', 'NorthWest', '-geometry', f'{round(l):+d}{round(t):+d}', '-composite']
+    return save(i, cmd, W, H, dpi)
 
 
 def render(job):
@@ -229,6 +354,10 @@ def render(job):
                 if a % 180:
                     l, t = l + (w - h) / 2, t + (h - w) / 2
             cmd += ['('] + layer + [')', '-gravity', 'NorthWest', '-geometry', f'{round(l):+d}{round(t):+d}', '-composite']
+    return save(i, cmd, W, H, dpi)
+
+
+def save(i, cmd, W, H, dpi):
     f = f'{work}/sheet-{i:03d}.jpg'
     r = subprocess.run(cmd + ['+repage', '-strip', '-type', 'TrueColor', '-density', str(dpi), '-units', 'PixelsPerInch', '-quality', '90', f],
                        stderr=subprocess.PIPE, text=True)
@@ -263,8 +392,12 @@ def pdf(sheets):
 
 
 os.makedirs(work, exist_ok=True)
-pages = re.findall(r'<ProjectPage.*?</ProjectPage>', unpack(args.dpp).decode('utf8'), re.S)
+if new:
+    project = ET.fromstring(unpack(args.dpp))
+    pages = [project.find('Cover'), *project.findall('Pages/IfolorPage')]
+else:
+    pages = re.findall(r'<ProjectPage.*?</ProjectPage>', unpack(args.dpp).decode('utf8'), re.S)
 with ThreadPoolExecutor(args.workers) as ex:
-    sheets = list(ex.map(render, enumerate(pages)))
+    sheets = list(ex.map(render_ipp if new else render, enumerate(pages)))
 pdf(sheets)
 print(f'{len(sheets)} sheets, {os.path.getsize(out) / 1e6:.0f} MB, missing photos: {missing or "none"}')
